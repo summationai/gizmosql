@@ -10,6 +10,9 @@ import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
+
+import pyarrow as pa
 
 import duckdb
 
@@ -17,6 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
 from analytics_lineage import Edge, candidate, changes_affect  # noqa: E402
 from analytics_materializer import recent_queries  # noqa: E402
+from analytics_publication import write_arrow  # noqa: E402
 
 SOURCE = ("lake", "main", "orders")
 QUERY = "SELECT SUM(total) AS gross FROM lake.main.orders WHERE region = 'EU'"
@@ -31,6 +35,44 @@ def unused_port():
 
 
 class EligibilityTest(unittest.TestCase):
+    def test_publishes_utf8_grouping_keys(self):
+        with tempfile.TemporaryDirectory() as directory, duckdb.connect() as db:
+            result = Path(directory) / "result.arrow"
+            db.execute("""
+                CREATE TABLE grouped AS
+                SELECT label, SUM(value) AS total, COUNT(*) AS items
+                FROM (VALUES ('café', 1.25), ('café', 2.75), ('', 3.00), (NULL, 4.00)) AS inputs(label, value)
+                GROUP BY label
+            """)
+            for large_offsets, arrow_type in (
+                (False, pa.string()),
+                (True, pa.large_string()),
+            ):
+                with self.subTest(large_offsets=large_offsets):
+                    db.execute("SET arrow_large_buffer_size = ?", [large_offsets])
+                    self.assertTrue(write_arrow(db, "grouped", result))
+                    with pa.ipc.open_file(result) as reader:
+                        table = reader.read_all()
+                    self.assertEqual(table.schema.field("label").type, arrow_type)
+                    self.assertEqual(
+                        {
+                            row["label"]: (row["total"], row["items"])
+                            for row in table.to_pylist()
+                        },
+                        {"café": (4, 2), "": (3, 1), None: (4, 1)},
+                    )
+
+            unsupported = Path(directory) / "unsupported.arrow"
+            db.execute("CREATE TABLE unsupported AS SELECT 1.25::DOUBLE AS total")
+            self.assertFalse(write_arrow(db, "unsupported", unsupported))
+            self.assertFalse(unsupported.exists())
+
+            oversized = Path(directory) / "oversized.arrow"
+            db.execute("CREATE TABLE oversized AS SELECT repeat('x', 1024) AS label")
+            with patch("analytics_publication.MAX_IPC_BYTES", 512):
+                self.assertFalse(write_arrow(db, "oversized", oversized))
+            self.assertFalse(oversized.exists())
+
     def test_approved_aggregates_only(self):
         for query in (
             QUERY,

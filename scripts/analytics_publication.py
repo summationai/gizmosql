@@ -31,10 +31,13 @@ def atomic_write(path, write):
 def write_arrow(db, name, path):
     reader = db.execute(f'SELECT * FROM main."{name}"').to_arrow_reader(batch_size=4096)
     if not all(
-        pa.types.is_integer(field.type) or pa.types.is_decimal(field.type)
+        pa.types.is_integer(field.type)
+        or pa.types.is_decimal(field.type)
+        or pa.types.is_string(field.type)
+        or pa.types.is_large_string(field.type)
         for field in reader.schema
     ):
-        return False  # restrict serving to exact numeric results in the pilot
+        return False
     size = 0
     try:
 

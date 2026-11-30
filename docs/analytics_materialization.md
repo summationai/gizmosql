@@ -73,7 +73,7 @@ When the server version predates cache-hit instrumentation, export `false AS mat
 
 ## Enable automatic query reuse
 
-Use the stable DuckDB 1.5 channel for server reuse. Queue limits, session timeouts, and enabled DuckDB profiling use normal source execution. Built-in execution instrumentation records cache hits with `materialization_hit = true`. Pass `--publish` to the worker. It publishes bounded Arrow IPC files and exact-query manifests under the private state directory. Give the server process read access to that directory and put it outside DuckDB's allowed SQL filesystem paths. The server reads artifacts through C++ without attaching the worker database to DuckDB. Run the updated worker once to republish older manifests in format 2.
+Use the stable DuckDB 1.5 channel for server reuse. Queue limits, session timeouts, and enabled DuckDB profiling use normal source execution. Built-in execution instrumentation records cache hits with `materialization_hit = true`. Pass `--publish` to the worker. It publishes bounded Arrow IPC files and exact-query manifests under the private state directory. Published results can include text grouping columns, integers, and decimals. Give the server process read access to that directory and put it outside DuckDB's allowed SQL filesystem paths. The server reads artifacts through C++ without attaching the worker database to DuckDB. Run the updated worker once to republish older manifests in format 2.
 
 Use a read-only DuckLake attachment on the GizmoSQL serving process. Load all required extensions and attach the source and read-only PostgreSQL metadata under the same aliases as the worker, then seal the server configuration in its initialization SQL.
 
