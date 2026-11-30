@@ -801,17 +801,19 @@ InstrumentationManager::Backend InstrumentationManager::DetectBackend() {
 
 arrow::Status InstrumentationManager::InitializeSchema() {
   try {
-    // Ensure the json extension is loaded (required for JSON column type)
-    auto json_result = writer_connection_->Get().Query("INSTALL json; LOAD json;");
-    if (json_result->HasError()) {
-      return arrow::Status::Invalid("Failed to load json extension: ",
-                                    json_result->GetError());
-    }
-
-    // PostgreSQL gets the full relational schema built with native PG SQL via
-    // postgres_execute() (see InitializePostgresSchema for why).
+    // PostgreSQL stores JSON fields as VARCHAR and creates them using native DDL.
     if (backend_ == Backend::kPostgres) {
       return InitializePostgresSchema();
+    }
+
+    // A sealed server can preload JSON during initialization. Avoid filesystem
+    // access to install it again after configuration is locked.
+    if (!db_instance_->ExtensionIsLoaded("json")) {
+      auto json_result = writer_connection_->Get().Query("INSTALL json; LOAD json;");
+      if (json_result->HasError()) {
+        return arrow::Status::Invalid("Failed to load json extension: ",
+                                      json_result->GetError());
+      }
     }
 
     // File-based DuckDB gets the full relational schema (keys, CHECKs,
