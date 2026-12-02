@@ -99,7 +99,7 @@ Use the same source, settings, catalog incarnation and username in both processe
 
 The server binds and authorizes the original query before checking the artifact. It checks function resolution and settings in the caller's session. It verifies the current DuckLake snapshot with a live snapshot ID read and a PostgreSQL lookup of the published snapshot's metadata row. Snapshot history stays on the worker. The metadata catalog alias and schema must match on the two attachments so the server can look up the same metadata row.
 
-Any commit advances the snapshot and sends reads to the source until the worker verifies or rebuilds the artifact. An unavailable or invalid artifact also causes source execution. A hit also writes an `Analytics materialization hit` log event for diagnostics.
+Any commit advances the snapshot and sends reads to the source until the worker verifies or rebuilds the artifact. An unavailable or invalid artifact also causes source execution. A hit logs `Analytics materialization hit`. When a published candidate falls back, the server logs `Analytics materialization fallback` with `reason` and `lookup_ms`. The reason `snapshot_changed` identifies a live snapshot that differs from the published snapshot. The reason `artifact_unavailable` identifies a missing or unreadable result file. Fallback events omit SQL text. Ordinary uncached executions and requests outside the pilot scope continue through normal query instrumentation.
 
 ## Inspect builds and refreshes
 

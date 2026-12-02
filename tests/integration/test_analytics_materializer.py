@@ -18,7 +18,12 @@ import duckdb
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
-from analytics_lineage import Edge, candidate, changes_affect  # noqa: E402
+from analytics_lineage import (  # noqa: E402
+    Edge,
+    candidate,
+    changes_affect,
+    restore_view_catalog,
+)
 from analytics_materializer import recent_queries  # noqa: E402
 from analytics_publication import write_arrow  # noqa: E402
 
@@ -35,6 +40,17 @@ def unused_port():
 
 
 class EligibilityTest(unittest.TestCase):
+    def test_restores_view_catalog_without_replacing_literals(self):
+        definition = (
+            "SELECT total FROM {DUCKLAKE_CATALOG}.main.orders "
+            "WHERE region = '{DUCKLAKE_CATALOG}.test'"
+        )
+        self.assertEqual(
+            restore_view_catalog(definition, "lake"),
+            'SELECT total FROM "lake".main.orders '
+            "WHERE region = '{DUCKLAKE_CATALOG}.test'",
+        )
+
     def test_publishes_utf8_grouping_keys(self):
         with tempfile.TemporaryDirectory() as directory, duckdb.connect() as db:
             result = Path(directory) / "result.arrow"
@@ -403,13 +419,29 @@ class FlightSQLMaterializationTest(unittest.TestCase):
             def artifact_hits():
                 return query_log.read_text().count("Analytics materialization hit")
 
-            def flight_query(expected, *, hit):
+            def fallback_reasons():
+                events = (
+                    json.loads(line)
+                    for line in query_log.read_text().splitlines()
+                    if "Analytics materialization fallback" in line
+                )
+                reasons = []
+                for event in events:
+                    self.assertNotIn("sql", event)
+                    reasons.append(event["reason"])
+                return reasons
+
+            def flight_query(expected, *, hit, fallback=None):
                 before = artifact_hits()
+                fallbacks_before = len(fallback_reasons())
                 self.assertIn(
                     str(expected), self.command(*client, VIEW_QUERY, env=env).splitlines()
                 )
                 self.assertEqual(
                     artifact_hits() - before, int(hit), query_log.read_text()[-4000:]
+                )
+                self.assertEqual(
+                    fallback_reasons()[fallbacks_before:], [fallback] if fallback else []
                 )
 
             def artifacts():
@@ -471,7 +503,7 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                 hidden = blob.with_suffix(".held")
                 blob.rename(hidden)
                 try:
-                    flight_query(11, hit=False)
+                    flight_query(11, hit=False, fallback="artifact_unavailable")
                 finally:
                     hidden.rename(blob)
                 before = artifact_hits()
@@ -526,7 +558,7 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                 # Same unqualified table name, different schema and stable DuckLake object ID.
                 writer.execute("INSERT INTO lake.audit.orders VALUES ('EU', 500)")
                 if exercise_execution:
-                    flight_query(11, hit=False)
+                    flight_query(11, hit=False, fallback="snapshot_changed")
                 self.assertNotIn("published", self.command(*worker))
                 self.assertEqual(artifacts(), first)
                 for name, snapshot, _, _ in first.values():
@@ -540,9 +572,7 @@ class FlightSQLMaterializationTest(unittest.TestCase):
 
                 writer.execute("INSERT INTO lake.main.orders VALUES ('EU', 5)")
                 if exercise_execution:
-                    flight_query(
-                        16, hit=False
-                    )  # the published artifact still contains 11
+                    flight_query(16, hit=False, fallback="snapshot_changed")
                     self.assertEqual(artifacts(), first)
                 self.assertEqual(self.command(*worker).count("published"), 1)
                 second = artifacts()

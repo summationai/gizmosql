@@ -145,7 +145,7 @@ std::string AnalyticsCache::TicketProof(const ClientSession& session,
                                                  (*serialized)->ToString());
 }
 
-std::shared_ptr<arrow::RecordBatchReader> AnalyticsCache::TryRead(
+AnalyticsCache::ReadResult AnalyticsCache::TryRead(
     const ClientSession& session, const std::string& sql, const std::string& ticket_proof,
     const std::shared_ptr<arrow::Schema>& schema,
     duckdb::PreparedStatement& statement) const {
@@ -155,36 +155,40 @@ std::shared_ptr<arrow::RecordBatchReader> AnalyticsCache::TryRead(
       !statement.GetStatementProperties().IsReadOnly() ||
       statement.GetStatementProperties().read_databases.size() != 1 ||
       !statement.GetStatementProperties().read_databases.contains(catalog_)) {
-    return nullptr;
+    return {};
   }
+  bool has_manifest = false;
   try {
     const auto expected = TicketProof(session, sql, *schema);
     if (expected.empty() || expected.size() != ticket_proof.size() ||
         CRYPTO_memcmp(expected.data(), ticket_proof.data(), expected.size()) != 0)
-      return nullptr;
+      return {};
     const auto key = ReadSmallFile(directory_ / "identity.key", kKeyBytes);
-    if (key.size() != kKeyBytes) return nullptr;
+    if (key.size() != kKeyBytes) return {};
     const auto match = SecurityUtilities::HMAC_SHA256(
         key, "query" + kSeparator + username_ + kSeparator + sql);
     const auto manifest_path = directory_ / "published" / ("match_" + match + ".json");
-    if (!PrivateFile(connection, manifest_path)) return nullptr;
+    if (!PrivateFile(connection, manifest_path)) return {};
+    has_manifest = true;
     const auto manifest = json::parse(ReadSmallFile(manifest_path, kMaxMetadataBytes));
     if (manifest.at("format") != 2 || manifest.at("epoch") != epoch_ ||
         manifest.at("catalog") != catalog_)
-      return nullptr;
+      return {nullptr, "manifest_invalid"};
     const auto artifact_name = manifest.at("artifact").get<std::string>();
     static const std::regex artifact_pattern("mv_[0-9a-f]{64}_[0-9a-f]{32}\\.arrow");
-    if (!std::regex_match(artifact_name, artifact_pattern)) return nullptr;
+    if (!std::regex_match(artifact_name, artifact_pattern))
+      return {nullptr, "manifest_invalid"};
     const auto artifact = directory_ / "published" / artifact_name;
     const auto settings = manifest.at("settings").get<std::string>();
-    if (!PrivateFile(connection, artifact) || !CanUseSourceSnapshot(connection, settings))
-      return nullptr;
+    if (!PrivateFile(connection, artifact)) return {nullptr, "artifact_unavailable"};
+    if (!CanUseSourceSnapshot(connection, settings))
+      return {nullptr, "session_ineligible"};
 
     // current_snapshot() observes commits from other clients. Match its ID and check
     // the exact metadata row in PostgreSQL without enumerating snapshot history.
     const auto& checked = manifest.at("snapshot");
     if (!checked.is_array() || checked.size() != 3 || !checked[0].is_number_integer())
-      return nullptr;
+      return {nullptr, "manifest_invalid"};
     const auto id = std::to_string(checked[0].get<int64_t>());
     const auto metadata_catalog = manifest.at("metadata_catalog").get<std::string>();
     const auto metadata_schema = manifest.at("metadata_schema").get<std::string>();
@@ -195,10 +199,10 @@ std::shared_ptr<arrow::RecordBatchReader> AnalyticsCache::TryRead(
     // A private connection preserves the Flight session's active result.
     duckdb::Connection probe(*connection.context->db);
     const auto snapshot = probe.Query(
-        "SELECT s.snapshot_id, system.main.epoch_us(s.snapshot_time), s.schema_version, "
+        "SELECT c.id, system.main.epoch_us(s.snapshot_time), s.schema_version, "
         "system.main.version(), d.data_path, d.extension_version, db.database_oid "
         "FROM \"" +
-        catalog_ + "\".current_snapshot() c JOIN system.main.postgres_query(" +
+        catalog_ + "\".current_snapshot() c LEFT JOIN system.main.postgres_query(" +
         duckdb::Value(metadata_catalog).ToSQLString() + ", " +
         duckdb::Value(point_lookup).ToSQLString() +
         ") s ON s.snapshot_id = c.id "
@@ -212,9 +216,14 @@ std::shared_ptr<arrow::RecordBatchReader> AnalyticsCache::TryRead(
         "system.main.current_setting('lock_configuration') AND d.catalog_type = "
         "'postgres' "
         "AND db.type = 'ducklake' AND db.readonly");
-    if (snapshot->HasError() || snapshot->RowCount() != 1 ||
-        !CanUseSourceSnapshot(connection, settings) || session.kill_requested.load())
-      return nullptr;
+    if (snapshot->HasError() || snapshot->RowCount() != 1)
+      return {nullptr, "source_unverified"};
+    if (snapshot->GetValue(0, 0).GetValue<int64_t>() != checked[0].get<int64_t>())
+      return {nullptr, "snapshot_changed"};
+    if (snapshot->GetValue(1, 0).IsNull() || snapshot->GetValue(2, 0).IsNull())
+      return {nullptr, "source_unverified"};
+    if (!CanUseSourceSnapshot(connection, settings) || session.kill_requested.load())
+      return {nullptr, "session_ineligible"};
     const auto source = json::array({snapshot->GetValue(0, 0).GetValue<int64_t>(),
                                      snapshot->GetValue(1, 0).GetValue<int64_t>(),
                                      snapshot->GetValue(2, 0).GetValue<int64_t>()});
@@ -226,24 +235,27 @@ std::shared_ptr<arrow::RecordBatchReader> AnalyticsCache::TryRead(
             manifest.at("extension").get<std::string>() ||
         snapshot->GetValue(6, 0).GetValue<uint64_t>() !=
             statement.GetStatementProperties().read_databases.at(catalog_).catalog_oid)
-      return nullptr;
+      return {nullptr, "source_mismatch"};
 
     auto input = arrow::io::ReadableFile::Open(artifact.string());
-    if (!input.ok()) return nullptr;
+    if (!input.ok()) return {nullptr, "artifact_unavailable"};
     const auto size = (*input)->GetSize();
-    if (!size.ok() || *size > kMaxArtifactBytes) return nullptr;
+    if (!size.ok() || *size > kMaxArtifactBytes) return {nullptr, "artifact_invalid"};
     const auto file = arrow::ipc::RecordBatchFileReader::Open(*input);
-    if (!file.ok() || !(*file)->schema()->Equals(*schema, true)) return nullptr;
+    if (!file.ok() || !(*file)->schema()->Equals(*schema, true))
+      return {nullptr, "artifact_invalid"};
     arrow::RecordBatchVector batches;
     for (int i = 0; i < (*file)->num_record_batches(); ++i) {
       auto batch = (*file)->ReadRecordBatch(i);
-      if (!batch.ok() || !(*batch)->ValidateFull().ok()) return nullptr;
+      if (!batch.ok() || !(*batch)->ValidateFull().ok())
+        return {nullptr, "artifact_invalid"};
       batches.push_back(std::move(*batch));
     }
     auto reader = arrow::RecordBatchReader::Make(std::move(batches), schema);
-    return reader.ok() ? std::move(*reader) : nullptr;
+    if (!reader.ok()) return {nullptr, "artifact_invalid"};
+    return {std::move(*reader)};
   } catch (const std::exception&) {
-    return nullptr;  // An unavailable or invalid artifact is an ordinary source read.
+    return {nullptr, has_manifest ? "lookup_failed" : nullptr};
   }
 }
 

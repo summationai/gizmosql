@@ -1874,16 +1874,16 @@ class DuckDBFlightSqlServer::Impl {
 #ifdef GIZMOSQL_ENTERPRISE
         const auto execution_start = std::chrono::system_clock::now();
 #endif
-        auto cached = analytics_cache_->TryRead(*client_session, sql, transaction_id,
-                                                schema, *prepared);
+        auto [cached, fallback_reason] = analytics_cache_->TryRead(
+            *client_session, sql, transaction_id, schema, *prepared);
+        const auto lookup_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - lookup_start)
+                                   .count();
         if (cached && !context.is_cancelled() && !client_session->kill_requested.load()) {
           const auto active = client_session->ActiveSqlHandle();
           if (active && *active == statement->GetStatementId()) {
             client_session->SetActiveSqlHandle("");
           }
-          const auto lookup_ms = std::chrono::duration<double, std::milli>(
-                                     std::chrono::steady_clock::now() - lookup_start)
-                                     .count();
           const auto log_level = client_session->query_log_level.load().value_or(
               GetQueryLogLevel(*client_session)
                   .ValueOr(arrow::util::ArrowLogLevel::ARROW_WARNING));
@@ -1911,6 +1911,13 @@ class DuckDBFlightSqlServer::Impl {
           }
 #endif
           return std::make_unique<flight::RecordBatchStream>(std::move(cached));
+        }
+        if (fallback_reason && !context.is_cancelled() &&
+            !client_session->kill_requested.load()) {
+          GIZMOSQL_LOGKV_SESSION(INFO, client_session,
+                                 "Analytics materialization fallback",
+                                 {"kind", "analytics"}, {"status", "fallback"},
+                                 {"reason", fallback_reason}, {"lookup_ms", lookup_ms});
         }
       }
     }

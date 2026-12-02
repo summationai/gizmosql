@@ -5,7 +5,8 @@ import re
 from typing import NamedTuple
 
 import sqlglot
-from sqlglot import exp
+from sqlglot import Dialect, exp
+from sqlglot.tokens import TokenType
 
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 AGGREGATES = (exp.Count, exp.Sum, exp.Min, exp.Max)
@@ -119,8 +120,24 @@ def input_relations(query):
     return tuple(dict.fromkeys(relations))
 
 
-def checked_select(sql, allowed_relations, *, aggregate):
+def restore_view_catalog(sql, catalog):
+    marker = "{DUCKLAKE_CATALOG}."
+    if marker not in sql:
+        return sql
+    parts = []
+    offset = 0
+    for token in Dialect.get_or_raise("duckdb").tokenize(sql):
+        if token.token_type is TokenType.L_BRACE and sql.startswith(marker, token.start):
+            parts.extend((sql[offset : token.start], quote_identifier(catalog), "."))
+            offset = token.start + len(marker)
+    parts.append(sql[offset:])
+    return "".join(parts)
+
+
+def checked_select(sql, allowed_relations, *, aggregate, view_catalog=None):
     try:
+        if view_catalog is not None:
+            sql = restore_view_catalog(sql, view_catalog)
         statements = sqlglot.parse(sql, read="duckdb")
         if len(statements) != 1:
             return None
@@ -230,7 +247,7 @@ def catalog_lineage(
             if len(resolved) + len(visiting) >= MAX_LINEAGE_RELATIONS:
                 raise ValueError("view lineage exceeds the relation limit")
             visiting.add(relation)
-            _, schema, name = relation
+            catalog, schema, name = relation
             kind = "view" if relation in allowed_views else "table"
             extra = ", obj.dialect, obj.sql, obj.column_aliases" if kind == "view" else ""
             rows = db.execute(
@@ -252,7 +269,12 @@ def catalog_lineage(
             if kind == "view":
                 dialect, definition, aliases = view
                 checked = (
-                    checked_select(definition, allowed_relations, aggregate=False)
+                    checked_select(
+                        definition,
+                        allowed_relations,
+                        aggregate=False,
+                        view_catalog=catalog,
+                    )
                     if dialect == "duckdb" and not aliases
                     else None
                 )

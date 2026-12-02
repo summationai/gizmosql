@@ -16,6 +16,11 @@ namespace gizmosql::ddb {
 
 class AnalyticsCache {
  public:
+  struct ReadResult {
+    std::shared_ptr<arrow::RecordBatchReader> reader;
+    const char* fallback_reason = nullptr;
+  };
+
   static arrow::Result<std::unique_ptr<AnalyticsCache>> Open(
       const std::string& config_path);
 
@@ -23,10 +28,10 @@ class AnalyticsCache {
   std::string TicketProof(const ClientSession& session, const std::string& sql,
                           const arrow::Schema& schema) const;
 
-  std::shared_ptr<arrow::RecordBatchReader> TryRead(
-      const ClientSession& session, const std::string& sql,
-      const std::string& ticket_proof, const std::shared_ptr<arrow::Schema>& schema,
-      duckdb::PreparedStatement& statement) const;
+  ReadResult TryRead(const ClientSession& session, const std::string& sql,
+                     const std::string& ticket_proof,
+                     const std::shared_ptr<arrow::Schema>& schema,
+                     duckdb::PreparedStatement& statement) const;
 
  private:
   AnalyticsCache(std::filesystem::path directory, std::string catalog, std::string epoch,
