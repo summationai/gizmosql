@@ -505,8 +505,8 @@ jobs:
           exit $TEST_EXIT_CODE
 
       - name: Sign and notarize the server release build
-        # Skip on pull_request: fork runs have no Apple signing secrets
-        if: github.event_name != 'pull_request'
+        # Keep ordinary fork builds independent of upstream signing credentials.
+        if: github.event_name != 'pull_request' && (!github.event.repository.fork || startsWith(github.ref, 'refs/tags/'))
         uses: toitlang/action-macos-sign-notarize@v1.3.0
         with:
           certificate: ${{ secrets.APPLE_CERTIFICATE }}
@@ -518,8 +518,7 @@ jobs:
           entitlements-path: macos/entitlements.plist
 
       - name: Sign and notarize the client release build
-        # Skip on pull_request: fork runs have no Apple signing secrets
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (!github.event.repository.fork || startsWith(github.ref, 'refs/tags/'))
         uses: toitlang/action-macos-sign-notarize@v1.3.0
         with:
           certificate: ${{ secrets.APPLE_CERTIFICATE }}
@@ -832,6 +831,36 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Run native analytics pilot tests
+        if: matrix.platform == 'amd64' && matrix.duckdb_channel == 'stable'
+        shell: bash
+        run: |
+          server_version="$(build/gizmosql_server --print-duckdb-version)"
+          if [[ "$server_version" != v1.5.* ]]; then
+            echo "Native analytics reuse is available on stable DuckDB 1.5 only."
+            exit 0
+          fi
+          analytics_venv="$RUNNER_TEMP/analytics-venv"
+          python3 -m venv "$analytics_venv"
+          analytics_python="$analytics_venv/bin/python"
+          "$analytics_python" -m pip install -r scripts/requirements-analytics.txt
+          export GIZMOSQL_TEST_BIN_DIR="$PWD/build"
+          GIZMOSQL_TEST_POSTGRES_BIN_DIR="$(pg_config --bindir)"
+          GIZMOSQL_TEST_EXTENSION_DIR="$RUNNER_TEMP/analytics-extensions"
+          test -x "$GIZMOSQL_TEST_POSTGRES_BIN_DIR/initdb"
+          export GIZMOSQL_TEST_POSTGRES_BIN_DIR GIZMOSQL_TEST_EXTENSION_DIR
+          extension_release="$("$analytics_python" -c 'import duckdb; print(duckdb.sql("SELECT version()").fetchone()[0] + "/" + duckdb.sql("PRAGMA platform").fetchone()[0])')"
+          if [[ "${extension_release%%/*}" != "$server_version" ]]; then
+            echo "Pilot worker DuckDB must match the server version ($server_version)."
+            exit 1
+          fi
+          mkdir -p "$GIZMOSQL_TEST_EXTENSION_DIR"
+          for extension in httpfs postgres_scanner ducklake; do
+            curl --fail --location --silent --show-error --retry 3 "https://extensions.duckdb.org/$extension_release/$extension.duckdb_extension.gz" |
+              gzip -dc > "$GIZMOSQL_TEST_EXTENSION_DIR/$extension.duckdb_extension"
+          done
+          "$analytics_python" -m unittest discover -s tests/integration -p 'test_analytics_*.py' -v
+
       - name: Run Python Tests (Linux)
         run: |
           python3 -m venv /tmp/test_venv
@@ -892,9 +921,8 @@ jobs:
           mv gizmosql_client${{ env.bin_suffix }} gizmosql_client
 
       - name: Login to Docker Hub
-        # Skip on pull_request: fork runs have no Docker Hub secrets (the
-        # image build below is cache-only on non-tag refs anyway)
-        if: github.event_name != 'pull_request'
+        # Fork branch builds only export a local build cache.
+        if: github.event_name != 'pull_request' && (!github.event.repository.fork || startsWith(github.ref, 'refs/tags/'))
         uses: docker/login-action@v4
         with:
           registry: docker.io
@@ -1067,12 +1095,16 @@ jobs:
       # 2022 / 14.44 to VS 18 / 14.51 in Sept 2026) made every restored cache
       # fail at configure with "not a full path to an existing compiler tool".
       # With the version in the key, a toolset change is a cold build instead.
-      - name: Resolve MSVC toolset version for cache keys
+      - name: Resolve Windows build cache inputs
         id: msvc
         shell: pwsh
         run: |
           if (-not $env:VCToolsVersion) { throw "VCToolsVersion is not set; did msvc-dev-cmd run?" }
           "version=$env:VCToolsVersion" >> $env:GITHUB_OUTPUT
+          # CMake records the absolute checkout path. Hosted runners can switch between C: and D:.
+          $workspace = [Text.Encoding]::UTF8.GetBytes($env:GITHUB_WORKSPACE.ToLowerInvariant())
+          $workspaceKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($workspace)).Substring(0, 12)
+          "workspace=$workspaceKey" >> $env:GITHUB_OUTPUT
           Write-Host "MSVC toolset: $env:VCToolsVersion ($env:VCToolsInstallDir)"
 
       - name: Restore vcpkg cache
@@ -1125,9 +1157,9 @@ jobs:
             !build/third_party/src
             build/third_party/src/*
             !build/third_party/src/duckdb_project*
-          key: deps-v5-windows-${{ matrix.vc_arch }}-msvc${{ steps.msvc.outputs.version }}-apache-arrow-26.0.1-${{ hashFiles('third_party/Arrow_CMakeLists.txt.in', 'third_party/patch_arrow.cmake', 'third_party/patch_grpc.cmake', 'third_party/JWTCPP_CMakeLists.txt.in', 'third_party/OpenTelemetry_CMakeLists.txt.in', 'third_party/SQLite_CMakeLists.txt.in', 'third_party/gflags_CMakeLists.txt.in', 'third_party/httplib_CMakeLists.txt.in', 'third_party/replxx_CMakeLists.txt.in') }}
+          key: deps-v5-windows-${{ matrix.vc_arch }}-${{ steps.msvc.outputs.workspace }}-msvc${{ steps.msvc.outputs.version }}-apache-arrow-26.0.1-${{ hashFiles('third_party/Arrow_CMakeLists.txt.in', 'third_party/patch_arrow.cmake', 'third_party/patch_grpc.cmake', 'third_party/JWTCPP_CMakeLists.txt.in', 'third_party/OpenTelemetry_CMakeLists.txt.in', 'third_party/SQLite_CMakeLists.txt.in', 'third_party/gflags_CMakeLists.txt.in', 'third_party/httplib_CMakeLists.txt.in', 'third_party/replxx_CMakeLists.txt.in') }}
           restore-keys: |
-            deps-v5-windows-${{ matrix.vc_arch }}-msvc${{ steps.msvc.outputs.version }}-apache-arrow-26.0.1-
+            deps-v5-windows-${{ matrix.vc_arch }}-${{ steps.msvc.outputs.workspace }}-msvc${{ steps.msvc.outputs.version }}-apache-arrow-26.0.1-
 
       - name: Restore DuckDB cache
         id: duckdb-cache
@@ -1136,7 +1168,7 @@ jobs:
           path: |
             build/third_party/duckdb
             build/third_party/src/duckdb_project*
-          key: duckdb-v2-windows-${{ matrix.vc_arch }}-msvc${{ steps.msvc.outputs.version }}-${{ matrix.duckdb_channel }}-${{ steps.duckdb-tag.outputs.tag }}-${{ hashFiles('third_party/DuckDB_CMakeLists.txt.in', 'third_party/duckdb_extensions.cmake') }}
+          key: duckdb-v2-windows-${{ matrix.vc_arch }}-${{ steps.msvc.outputs.workspace }}-msvc${{ steps.msvc.outputs.version }}-${{ matrix.duckdb_channel }}-${{ steps.duckdb-tag.outputs.tag }}-${{ hashFiles('third_party/DuckDB_CMakeLists.txt.in', 'third_party/duckdb_extensions.cmake') }}
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -1172,7 +1204,7 @@ jobs:
             !build/third_party/src
             build/third_party/src/*
             !build/third_party/src/duckdb_project*
-          key: deps-v5-windows-${{ matrix.vc_arch }}-msvc${{ steps.msvc.outputs.version }}-apache-arrow-26.0.1-${{ hashFiles('third_party/Arrow_CMakeLists.txt.in', 'third_party/patch_arrow.cmake', 'third_party/patch_grpc.cmake', 'third_party/JWTCPP_CMakeLists.txt.in', 'third_party/OpenTelemetry_CMakeLists.txt.in', 'third_party/SQLite_CMakeLists.txt.in', 'third_party/gflags_CMakeLists.txt.in', 'third_party/httplib_CMakeLists.txt.in', 'third_party/replxx_CMakeLists.txt.in') }}
+          key: deps-v5-windows-${{ matrix.vc_arch }}-${{ steps.msvc.outputs.workspace }}-msvc${{ steps.msvc.outputs.version }}-apache-arrow-26.0.1-${{ hashFiles('third_party/Arrow_CMakeLists.txt.in', 'third_party/patch_arrow.cmake', 'third_party/patch_grpc.cmake', 'third_party/JWTCPP_CMakeLists.txt.in', 'third_party/OpenTelemetry_CMakeLists.txt.in', 'third_party/SQLite_CMakeLists.txt.in', 'third_party/gflags_CMakeLists.txt.in', 'third_party/httplib_CMakeLists.txt.in', 'third_party/replxx_CMakeLists.txt.in') }}
 
       - name: Save DuckDB cache
         # Tag-scoped caches can never be restored by another ref and only
@@ -1183,7 +1215,7 @@ jobs:
           path: |
             build/third_party/duckdb
             build/third_party/src/duckdb_project*
-          key: duckdb-v2-windows-${{ matrix.vc_arch }}-msvc${{ steps.msvc.outputs.version }}-${{ matrix.duckdb_channel }}-${{ steps.duckdb-tag.outputs.tag }}-${{ hashFiles('third_party/DuckDB_CMakeLists.txt.in', 'third_party/duckdb_extensions.cmake') }}
+          key: duckdb-v2-windows-${{ matrix.vc_arch }}-${{ steps.msvc.outputs.workspace }}-msvc${{ steps.msvc.outputs.version }}-${{ matrix.duckdb_channel }}-${{ steps.duckdb-tag.outputs.tag }}-${{ hashFiles('third_party/DuckDB_CMakeLists.txt.in', 'third_party/duckdb_extensions.cmake') }}
 
       - name: Copy VC++ runtime DLLs for DuckDB extension compatibility
         shell: pwsh
@@ -1216,8 +1248,8 @@ jobs:
   sign-windows:
     name: Sign Windows (${{ matrix.platform }}, ${{ matrix.duckdb_channel }})
     needs: build-project-windows
-    # Skip on pull_request: fork runs have no Azure signing secrets
-    if: github.event_name != 'pull_request'
+    # Fork branch builds already upload the unsigned executables.
+    if: github.event_name != 'pull_request' && (!github.event.repository.fork || startsWith(github.ref, 'refs/tags/'))
     runs-on: windows-latest
     environment: production
     strategy:
@@ -1289,8 +1321,7 @@ jobs:
   build-msi:
     name: Build MSI (${{ matrix.platform }}, ${{ matrix.duckdb_channel }})
     needs: sign-windows
-    # Skip on pull_request: fork runs have no Azure signing secrets
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (!github.event.repository.fork || startsWith(github.ref, 'refs/tags/'))
     runs-on: windows-latest
     environment: production
     strategy:
@@ -2042,12 +2073,9 @@ jobs:
 
   build-ios:
     name: Build & Sign iOS App
-    # Skip on pull_request: fork runs have no iOS signing secrets. NOTE: this
-    # means iOS-only breakage (e.g. the RunFlightSQLServer positional-caller
-    # gotcha in the iOS bridge) is not caught on fork PRs — it surfaces on the
-    # push build after merge.
+    # iOS signing requires upstream credentials on branch builds.
     needs: changes
-    if: needs.changes.outputs.build == 'true' && github.event_name != 'pull_request'
+    if: needs.changes.outputs.build == 'true' && github.event_name != 'pull_request' && (!github.event.repository.fork || startsWith(github.ref, 'refs/tags/'))
     # macos-26 runner image ships Xcode 26 / iOS 26 SDK. Apple requires
     # all App Store Connect uploads (and TestFlight builds) to be built
     # with the iOS 26 SDK starting 2026-04-28; older runners (macos-14

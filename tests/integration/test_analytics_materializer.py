@@ -325,32 +325,54 @@ class FlightSQLMaterializationTest(unittest.TestCase):
             )
             env["GIZMOSQL_ANALYTICS_CACHE_CONFIG"] = str(config)
         startup_log = root / "startup.log"
-        with startup_log.open("w") as startup:
-            server = subprocess.Popen(
-                [
-                    gizmo_bin / "gizmosql_server",
-                    "--hostname",
-                    "127.0.0.1",
-                    "--port",
-                    str(flight_port),
-                    "--health-port",
-                    "0",
-                    "--username",
-                    "pilot",
-                    "--init-sql-commands-file",
-                    server_init,
-                    "--print-queries",
-                    "--log-format",
-                    "json",
-                    "--query-log-level",
-                    "info",
-                    "--log-file",
-                    query_log,
-                ],
-                env=env,
-                stdout=startup,
-                stderr=subprocess.STDOUT,
-            )
+        server_args = [
+            gizmo_bin / "gizmosql_server",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            str(flight_port),
+            "--health-port",
+            "0",
+            "--username",
+            "pilot",
+            "--init-sql-commands-file",
+            server_init,
+            "--print-queries",
+            "--log-format",
+            "json",
+            "--query-log-level",
+            "info",
+            "--log-file",
+            query_log,
+        ]
+
+        def stop_server(server):
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=10)
+
+        def start_server(server_env):
+            with startup_log.open("a") as startup:
+                server = subprocess.Popen(
+                    server_args, env=server_env, stdout=startup, stderr=subprocess.STDOUT
+                )
+            deadline = time.monotonic() + 35
+            while time.monotonic() < deadline and server.poll() is None:
+                try:
+                    with socket.create_connection(
+                        ("127.0.0.1", flight_port), timeout=0.2
+                    ):
+                        return server
+                except OSError:
+                    time.sleep(0.12)
+            stop_server(server)
+            details = startup_log.read_text()
+            self.fail(details[-3000:] or "server did not start")
+
+        server = start_server(env)
         try:
             client = (
                 gizmo_bin / "gizmosql_client",
@@ -365,23 +387,6 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                 "--csv",
                 "--command",
             )
-            deadline = time.monotonic() + 35
-            while time.monotonic() < deadline and server.poll() is None:
-                try:
-                    with socket.create_connection(
-                        ("127.0.0.1", flight_port), timeout=0.2
-                    ):
-                        break
-                except OSError:
-                    time.sleep(0.12)
-            else:
-                details = (
-                    query_log.read_text()
-                    if query_log.exists()
-                    else startup_log.read_text()
-                )
-                self.fail(details[-3000:] or "server did not start")
-
             worker = (
                 sys.executable,
                 REPO / "scripts/analytics_materializer.py",
@@ -431,11 +436,11 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                     reasons.append(event["reason"])
                 return reasons
 
-            def flight_query(expected, *, hit, fallback=None):
+            def flight_query(expected, *, hit, fallback=None, sql=VIEW_QUERY):
                 before = artifact_hits()
                 fallbacks_before = len(fallback_reasons())
                 self.assertIn(
-                    str(expected), self.command(*client, VIEW_QUERY, env=env).splitlines()
+                    str(expected), self.command(*client, sql, env=env).splitlines()
                 )
                 self.assertEqual(
                     artifact_hits() - before, int(hit), query_log.read_text()[-4000:]
@@ -618,13 +623,15 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                     self.assertFalse(
                         list((state / "published").glob(f"{first[orders][0]}_*.arrow"))
                     )
+                    flight_query(2, hit=True, sql=INVENTORY_QUERY)
+                    stop_server(server)
+                    rollback_env = env.copy()
+                    del rollback_env["GIZMOSQL_ANALYTICS_CACHE_CONFIG"]
+                    server = start_server(rollback_env)
+                    flight_query(2, hit=False, sql=INVENTORY_QUERY)
+                    self.assertEqual(artifacts(), fifth)
         finally:
-            server.terminate()
-            try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait(timeout=10)
+            stop_server(server)
 
     def run_command(self, *args, env=None):
         return subprocess.run(
