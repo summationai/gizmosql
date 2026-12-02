@@ -95,9 +95,20 @@ Point `GIZMOSQL_ANALYTICS_CACHE_CONFIG` to a JSON file that identifies the worke
 }
 ```
 
-Use the same source, settings, catalog incarnation and username in both processes. Source writes can come from another process connected to the DuckLake catalog. The pilot serves the most frequently observed exact SQL spelling for each selected query, with integer or decimal output and an artifact size up to 8 MiB. Scope is direct, autocommit Flight SQL without a query timeout or catalog-scoped token. Other requests execute source SQL.
+Use the same source, settings, catalog incarnation and username in both processes. Source writes can come from another process connected to the DuckLake catalog. The pilot serves the most frequently observed exact SQL spelling for each selected query, with text, integer, or decimal output and an artifact size up to 8 MiB. Scope is direct, autocommit Flight SQL without a query timeout or catalog-scoped token. Other requests execute source SQL.
 
 The server binds and authorizes the original query before checking the artifact. It checks function resolution and settings in the caller's session. It verifies the current DuckLake snapshot with a live snapshot ID read and a PostgreSQL lookup of the published snapshot's metadata row. Snapshot history stays on the worker. The metadata catalog alias and schema must match on the two attachments so the server can look up the same metadata row.
+
+Daily rollups can group by a named `STRFTIME(date_column, '%Y-%m-%d')` projection. Use the expression or its position in `GROUP BY` and use fixed ISO `DATE` literals for date comparisons and ranges.
+
+```sql
+SELECT STRFTIME(order_day, '%Y-%m-%d') AS day, SUM(amount) AS total
+FROM lake.main.orders
+WHERE order_day BETWEEN DATE '2026-09-01' AND DATE '2026-09-30'
+GROUP BY 1;
+```
+
+The worker builds these rollups with DuckDB's system `strftime` and publishes them with manifest format 3. Servers that support this format check the caller's `strftime` binding. Earlier servers use source execution for these artifacts.
 
 Any commit advances the snapshot and sends reads to the source until the worker verifies or rebuilds the artifact. An unavailable or invalid artifact also causes source execution. A hit logs `Analytics materialization hit`. When a published candidate falls back, the server logs `Analytics materialization fallback` with `reason` and `lookup_ms`. The reason `snapshot_changed` identifies a live snapshot that differs from the published snapshot. The reason `artifact_unavailable` identifies a missing or unreadable result file. Fallback events omit SQL text. Ordinary uncached executions and requests outside the pilot scope continue through normal query instrumentation.
 
@@ -120,7 +131,7 @@ Commit a change to `lake.main.orders` from another connection and run another pa
 
 ## Pilot behavior
 
-- Admission uses successful direct Flight SQL source executions. The supported SQL subset uses fully qualified allowlisted relations, named `COUNT`, `SUM`, `MIN`, or `MAX` results, optional simple grouping, column-to-literal filters and inner or left equality joins. The worker parses and reserializes accepted queries before executing them.
+- Admission uses successful direct Flight SQL source executions. The supported SQL subset uses fully qualified allowlisted relations, named `COUNT`, `SUM`, `MIN`, or `MAX` results, optional column or daily grouping, column-to-literal filters and inner or left equality joins. The worker parses and reserializes accepted queries before executing them.
 - Each pass uses up to 4,096 recent matching instrumentation executions. The defaults are a one-hour window, at least three source executions, at least 100 ms average source execution time, 30-second polls, eight materializations, and a 100,000-row limit per artifact. Candidates rank by total observed source duration. Remaining slots can retain existing artifacts based on recent cache hits, even after their source execution records age out.
 - The worker records table and view edges using DuckLake object IDs and UUIDs. A change to a transitive source or its view definition rebuilds the affected artifacts. Missing, expired or unrecognized changeset history triggers a conservative rebuild when lineage can be resolved. Existing artifacts acquire lineage on their next successful refresh.
 - The state directory stores result rows, admitted SQL definitions and a private key used to derive artifact IDs. Keep that directory and the source initialization file restricted. The worker runs in a separate DuckDB instance. Stop it or use one-shot runs when inspecting the artifact file because DuckDB holds the writer lock while the worker is active.

@@ -245,13 +245,13 @@ def reconcile(db, key, args, metadata_catalog, metadata_schema):
         logging.warning("query history unavailable (%s)", type(error).__name__)
         return 1
     demand = counts + hits
-    totals, durations, reuse, tables, spellings = Counter(), Counter(), Counter(), {}, {}
+    totals, durations, reuse, queries, spellings = Counter(), Counter(), Counter(), {}, {}
     allowed_relations = args.source_table | args.source_view
     for sql in demand:
         eligible = candidate(sql, allowed_relations)
         if eligible:
-            definition, source = eligible
-            tables[definition] = source
+            definition = eligible.definition
+            queries[definition] = eligible
             prior = spellings.get(definition)
             if prior is None or (demand[sql], sql) > (demand[prior], prior):
                 spellings[definition] = sql
@@ -304,16 +304,17 @@ def reconcile(db, key, args, metadata_catalog, metadata_schema):
     failures = 0
     ready = {}
     for name, definition in selected.items():
+        query = queries[definition]
         try:
             try:
-                refresh(db, name, definition, tables[definition], args, metadata)
+                refresh(db, name, definition, query.relations, args, metadata)
             except SnapshotHistoryUnavailable:
                 logging.info("snapshot history unavailable for %s, rebuilding", name)
                 refresh(
                     db,
                     name,
                     definition,
-                    tables[definition],
+                    query.relations,
                     args,
                     metadata,
                     check_history=False,
@@ -322,7 +323,12 @@ def reconcile(db, key, args, metadata_catalog, metadata_schema):
             logging.warning("refresh failed for %s (%s)", name, type(error).__name__)
             failures += 1
         else:
-            ready[name] = (definition, spellings[definition], tables[definition][0][0])
+            ready[name] = (
+                definition,
+                spellings[definition],
+                query.relations[0][0],
+                query.uses_strftime,
+            )
     if args.publish:
         from analytics_publication import publish
 

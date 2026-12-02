@@ -62,7 +62,7 @@ def publish(db, directory, key, args, selected, metadata_catalog, metadata_schem
     """Publish one recent exact SQL spelling per selected materialization."""
     directory.mkdir(mode=0o700, exist_ok=True)
     manifests, blobs = set(), set()
-    for name, (definition, raw_sql, catalog) in selected.items():
+    for name, (definition, raw_sql, catalog, uses_strftime) in selected.items():
         row = db.execute(
             """
             SELECT m.source_epoch, m.snapshot_id, m.snapshot_time_us, epoch_us(m.refreshed_at),
@@ -91,7 +91,8 @@ def publish(db, directory, key, args, selected, metadata_catalog, metadata_schem
         ).hexdigest()
         manifest = directory / f"match_{match}.json"
         payload = {
-            "format": 2,
+            # Earlier servers must bypass artifacts that require a scalar binding check.
+            "format": 3 if uses_strftime else 2,
             "artifact": blob.name,
             "catalog": catalog,
             "epoch": row[0],

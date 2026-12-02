@@ -31,6 +31,11 @@ SOURCE = ("lake", "main", "orders")
 QUERY = "SELECT SUM(total) AS gross FROM lake.main.orders WHERE region = 'EU'"
 VIEW_QUERY = "SELECT SUM(total) AS gross FROM lake.main.pilot_orders"
 INVENTORY_QUERY = "SELECT COUNT(*) AS stocked FROM lake.main.inventory"
+DAILY_QUERY = (
+    "SELECT STRFTIME(order_day, '%Y-%m-%d') AS day, SUM(amount) AS total "
+    "FROM lake.main.daily_sales "
+    "WHERE order_day BETWEEN DATE '2026-09-01' AND DATE '2026-09-02' GROUP BY 1"
+)
 
 
 def unused_port():
@@ -114,6 +119,26 @@ class EligibilityTest(unittest.TestCase):
         ):
             with self.subTest(query=query):
                 self.assertIsNone(candidate(query, {SOURCE}))
+
+    def test_daily_rollup_requires_fixed_dates_and_format(self):
+        allowed = {("lake", "main", "daily_sales")}
+        for query in (
+            DAILY_QUERY,
+            DAILY_QUERY.replace("GROUP BY 1", "GROUP BY STRFTIME(order_day, '%Y-%m-%d')"),
+        ):
+            with self.subTest(query=query):
+                checked = candidate(query, allowed)
+                self.assertTrue(checked.uses_strftime)
+                self.assertIn('"system"."main".strftime', checked.definition)
+        for query in (
+            DAILY_QUERY.replace("'%Y-%m-%d'", "'%Y-%m'"),
+            DAILY_QUERY.replace("DATE '2026-09-01'", "current_date - 30"),
+            DAILY_QUERY.replace("STRFTIME(order_day,", "STRFTIME(order_day + 1,"),
+            DAILY_QUERY.replace("GROUP BY 1", "GROUP BY 2"),
+            DAILY_QUERY + " ORDER BY 1",
+        ):
+            with self.subTest(query=query):
+                self.assertIsNone(candidate(query, allowed))
 
     def test_changeset_requires_contiguous_known_history(self):
         anchor, head = (4, 100, 1), (5, 200, 1)
@@ -279,6 +304,11 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                 "CREATE TABLE lake.audit.orders (region VARCHAR, total BIGINT)"
             )
             writer.execute("CREATE TABLE lake.main.inventory AS SELECT 1 AS id")
+            writer.execute("""
+                CREATE TABLE lake.main.daily_sales (order_day DATE, amount DECIMAL(12, 2));
+                INSERT INTO lake.main.daily_sales VALUES
+                    ('2026-08-31', 100), ('2026-09-01', 10), ('2026-09-02', 7)
+            """)
             writer.execute(
                 "CREATE TABLE lake.main.regions AS SELECT 'EU' AS region UNION ALL SELECT 'US'"
             )
@@ -385,6 +415,7 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                 "--no-init",
                 "--quiet",
                 "--csv",
+                "--no-header",
                 "--command",
             )
             worker = (
@@ -402,6 +433,8 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                 "lake.main.regions",
                 "--source-table",
                 "lake.main.inventory",
+                "--source-table",
+                "lake.main.daily_sales",
                 "--source-view",
                 "lake.main.filtered_orders",
                 "--source-view",
@@ -439,15 +472,19 @@ class FlightSQLMaterializationTest(unittest.TestCase):
             def flight_query(expected, *, hit, fallback=None, sql=VIEW_QUERY):
                 before = artifact_hits()
                 fallbacks_before = len(fallback_reasons())
-                self.assertIn(
-                    str(expected), self.command(*client, sql, env=env).splitlines()
-                )
+                lines = self.command(*client, sql, env=env).splitlines()
+                self.assertIn(str(expected), lines)
                 self.assertEqual(
                     artifact_hits() - before, int(hit), query_log.read_text()[-4000:]
                 )
                 self.assertEqual(
                     fallback_reasons()[fallbacks_before:], [fallback] if fallback else []
                 )
+                return lines
+
+            def daily_query(expected, *, hit, fallback=None, sql=DAILY_QUERY):
+                lines = flight_query(expected[0], hit=hit, fallback=fallback, sql=sql)
+                self.assertCountEqual((line for line in lines if "," in line), expected)
 
             def artifacts():
                 with duckdb.connect(
@@ -613,6 +650,35 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                 fifth = artifacts()
                 self.assertEqual(fifth[orders][-1], 99)
                 self.assertEqual(fifth[inventory], fourth[inventory])
+
+                if exercise_execution:
+                    daily_rows = ["2026-09-01,10.00", "2026-09-02,7.00"]
+                    for _ in range(2):
+                        daily_query(daily_rows, hit=False)
+                    self.assertEqual(self.command(*worker).count("published"), 1)
+                    daily_query(daily_rows, hit=True)
+                    daily_query(
+                        ["shadowed,17.00"],
+                        hit=False,
+                        fallback="session_ineligible",
+                        sql=f"CREATE TEMP MACRO strftime(d, f) AS 'shadowed'; {DAILY_QUERY}",
+                    )
+
+                    writer.execute(
+                        "INSERT INTO lake.audit.orders (region, total) VALUES ('EU', 1)"
+                    )
+                    daily_query(daily_rows, hit=False, fallback="snapshot_changed")
+                    self.assertNotIn("published", self.command(*worker))
+                    daily_query(daily_rows, hit=True)
+
+                    writer.execute(
+                        "INSERT INTO lake.main.daily_sales VALUES ('2026-09-01', 5)"
+                    )
+                    daily_rows[0] = "2026-09-01,15.00"
+                    daily_query(daily_rows, hit=False, fallback="snapshot_changed")
+                    self.assertEqual(self.command(*worker).count("published"), 1)
+                    daily_query(daily_rows, hit=True)
+                    fifth = artifacts()
 
                 writer.execute("ALTER TABLE lake.main.orders DROP COLUMN total")
                 result = self.run_command(*worker)

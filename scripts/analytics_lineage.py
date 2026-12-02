@@ -9,6 +9,7 @@ from sqlglot import Dialect, exp
 from sqlglot.tokens import TokenType
 
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
+ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 AGGREGATES = (exp.Count, exp.Sum, exp.Min, exp.Max)
 COMPARISONS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
 MAX_LINEAGE_RELATIONS = 64
@@ -42,6 +43,12 @@ class Edge(NamedTuple):
     source_uuid: str
 
 
+class CheckedQuery(NamedTuple):
+    definition: str
+    relations: tuple
+    uses_strftime: bool
+
+
 def quote_identifier(value):
     return '"' + value.replace('"', '""') + '"'
 
@@ -63,16 +70,38 @@ def simple_column(node):
     )
 
 
+def date_literal(node):
+    return (
+        type(node) is exp.Cast
+        and allowed_args(node, "this", "to")
+        and node.to == exp.DataType(this=exp.DataType.Type.DATE)
+        and type(node.this) is exp.Literal
+        and node.this.is_string
+        and ISO_DATE.fullmatch(node.this.this)
+    )
+
+
+def simple_literal(node):
+    return type(node) in (exp.Literal, exp.Boolean) or date_literal(node)
+
+
 def simple_predicate(node):
     pending = [node]
     while pending:
         term = pending.pop().unnest()
         if type(term) is exp.And:
             pending.extend((term.this, term.expression))
+        elif type(term) is exp.Between:
+            if (
+                not allowed_args(term, "this", "low", "high")
+                or not simple_column(term.this)
+                or not all(date_literal(term.args.get(key)) for key in ("low", "high"))
+            ):
+                return False
         elif (
             type(term) not in COMPARISONS
             or not simple_column(term.this)
-            or type(term.expression) not in (exp.Literal, exp.Boolean)
+            or not simple_literal(term.expression)
         ):
             return False
     return True
@@ -134,6 +163,30 @@ def restore_view_catalog(sql, catalog):
     return "".join(parts)
 
 
+def daily_group(node):
+    return (
+        type(node) is exp.TimeToStr
+        and allowed_args(node, "this", "format")
+        and simple_column(node.this)
+        and node.args.get("format") == exp.Literal.string("%Y-%m-%d")
+    )
+
+
+def qualify_strftime(node):
+    if type(node) is exp.TimeToStr:
+        return exp.Dot.build(
+            [
+                exp.to_identifier("system"),
+                exp.to_identifier("main"),
+                exp.Anonymous(
+                    this="strftime",
+                    expressions=[node.this.copy(), node.args["format"].copy()],
+                ),
+            ]
+        )
+    return node
+
+
 def checked_select(sql, allowed_relations, *, aggregate, view_catalog=None):
     try:
         if view_catalog is not None:
@@ -149,16 +202,23 @@ def checked_select(sql, allowed_relations, *, aggregate, view_catalog=None):
             return None
         group = query.args.get("group")
         if group is not None and (
-            not aggregate
-            or not allowed_args(group, "expressions")
-            or not all(map(simple_column, group.expressions))
+            not aggregate or not allowed_args(group, "expressions")
         ):
             return None
-        group_columns = (
-            {(column.table.lower(), column.name.lower()) for column in group.expressions}
-            if group
-            else set()
-        )
+        daily_positions = {
+            exp.Literal.number(position): projection.this
+            for position, projection in enumerate(query.expressions, start=1)
+            if type(projection) is exp.Alias and daily_group(projection.this)
+        }
+        group_columns, daily_groups = set(), set()
+        for key in group.expressions if group else ():
+            key = daily_positions.get(key, key)
+            if daily_group(key):
+                daily_groups.add(key)
+            elif simple_column(key):
+                group_columns.add((key.table.lower(), key.name.lower()))
+            else:
+                return None
         output_names = set()
         has_aggregate = False
         for projection in query.expressions:
@@ -172,6 +232,8 @@ def checked_select(sql, allowed_relations, *, aggregate, view_catalog=None):
                 not aggregate
                 or (expression.table.lower(), expression.name.lower()) in group_columns
             ):
+                continue
+            if aliased and expression in daily_groups:
                 continue
             if (
                 not aggregate
@@ -193,7 +255,12 @@ def checked_select(sql, allowed_relations, *, aggregate, view_catalog=None):
         # Re-serialize the checked tree. Never send the log's raw SQL to DuckDB.
         for node in query.walk():
             node.comments = None
-        return query.sql(dialect="duckdb", identify=True), relations
+        if daily_groups:
+            # Resolve the worker's grouping function independently of its search path.
+            query = query.transform(qualify_strftime, copy=False)
+        return CheckedQuery(
+            query.sql(dialect="duckdb", identify=True), relations, bool(daily_groups)
+        )
     except (sqlglot.errors.SqlglotError, RecursionError):
         return None
 
@@ -282,7 +349,7 @@ def catalog_lineage(
                     raise ValueError(
                         "view definition is outside the approved lineage subset"
                     )
-                for parent in checked[1]:
+                for parent in checked.relations:
                     resolve(parent, ".".join(relation))
             visiting.remove(relation)
             resolved[relation] = (kind, object_id, object_uuid)
