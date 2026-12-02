@@ -36,6 +36,14 @@ DAILY_QUERY = (
     "FROM lake.main.daily_sales "
     "WHERE order_day BETWEEN DATE '2026-09-01' AND DATE '2026-09-02' GROUP BY 1"
 )
+ORDERED_DAILY_QUERY = (
+    DAILY_QUERY.replace(
+        "WHERE order_day BETWEEN DATE '2026-09-01' AND DATE '2026-09-02'",
+        "WHERE (order_day BETWEEN DATE '2026-09-01' AND DATE '2026-09-02' "
+        "OR order_day IS NULL) AND amount IN (5, 7, 10)",
+    )
+    + " HAVING SUM(amount) > 0 ORDER BY 1"
+)
 
 
 def unused_port():
@@ -135,10 +143,19 @@ class EligibilityTest(unittest.TestCase):
             DAILY_QUERY.replace("DATE '2026-09-01'", "current_date - 30"),
             DAILY_QUERY.replace("STRFTIME(order_day,", "STRFTIME(order_day + 1,"),
             DAILY_QUERY.replace("GROUP BY 1", "GROUP BY 2"),
-            DAILY_QUERY + " ORDER BY 1",
+            DAILY_QUERY + " ORDER BY 2",
+            DAILY_QUERY + " ORDER BY 1 LIMIT 1",
+            DAILY_QUERY + " HAVING random() > 0",
+            ORDERED_DAILY_QUERY.replace("IN (5, 7, 10)", "IN (SELECT 5)"),
         ):
             with self.subTest(query=query):
                 self.assertIsNone(candidate(query, allowed))
+        for query, order in (
+            (ORDERED_DAILY_QUERY, '"day" ASC NULLS LAST'),
+            (DAILY_QUERY + " ORDER BY day DESC NULLS FIRST", '"day" DESC NULLS FIRST'),
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(candidate(query, allowed).order_by, order)
 
     def test_changeset_requires_contiguous_known_history(self):
         anchor, head = (4, 100, 1), (5, 200, 1)
@@ -331,7 +348,7 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                 worker_init.read_text()
                 + """
                 SET enable_external_access = false;
-                SET allowed_configs = ['default_collation'];
+                SET allowed_configs = ['default_collation', 'default_order'];
                 SET lock_configuration = true;
             """
             )
@@ -482,9 +499,9 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                 )
                 return lines
 
-            def daily_query(expected, *, hit, fallback=None, sql=DAILY_QUERY):
+            def daily_query(expected, *, hit, fallback=None, sql=ORDERED_DAILY_QUERY):
                 lines = flight_query(expected[0], hit=hit, fallback=fallback, sql=sql)
-                self.assertCountEqual((line for line in lines if "," in line), expected)
+                self.assertEqual([line for line in lines if "," in line], expected)
 
             def artifacts():
                 with duckdb.connect(
@@ -658,10 +675,16 @@ class FlightSQLMaterializationTest(unittest.TestCase):
                     self.assertEqual(self.command(*worker).count("published"), 1)
                     daily_query(daily_rows, hit=True)
                     daily_query(
+                        daily_rows[::-1],
+                        hit=False,
+                        fallback="session_ineligible",
+                        sql=f"SET SESSION default_order='DESC'; {ORDERED_DAILY_QUERY}",
+                    )
+                    daily_query(
                         ["shadowed,17.00"],
                         hit=False,
                         fallback="session_ineligible",
-                        sql=f"CREATE TEMP MACRO strftime(d, f) AS 'shadowed'; {DAILY_QUERY}",
+                        sql=f"CREATE TEMP MACRO strftime(d, f) AS 'shadowed'; {ORDERED_DAILY_QUERY}",
                     )
 
                     writer.execute(

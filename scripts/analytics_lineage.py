@@ -47,6 +47,7 @@ class CheckedQuery(NamedTuple):
     definition: str
     relations: tuple
     uses_strftime: bool
+    order_by: str | None
 
 
 def quote_identifier(value):
@@ -85,22 +86,35 @@ def simple_literal(node):
     return type(node) in (exp.Literal, exp.Boolean) or date_literal(node)
 
 
-def simple_predicate(node):
+def simple_predicate(node, operand=simple_column):
     pending = [node]
     while pending:
         term = pending.pop().unnest()
-        if type(term) is exp.And:
+        if type(term) in (exp.And, exp.Or):
             pending.extend((term.this, term.expression))
+        elif type(term) is exp.Not:
+            pending.append(term.this)
+        elif type(term) is exp.In:
+            if (
+                not allowed_args(term, "this", "expressions")
+                or not operand(term.this)
+                or not term.expressions
+                or not all(map(simple_literal, term.expressions))
+            ):
+                return False
+        elif type(term) is exp.Is:
+            if not operand(term.this) or type(term.expression) is not exp.Null:
+                return False
         elif type(term) is exp.Between:
             if (
                 not allowed_args(term, "this", "low", "high")
-                or not simple_column(term.this)
+                or not operand(term.this)
                 or not all(date_literal(term.args.get(key)) for key in ("low", "high"))
             ):
                 return False
         elif (
             type(term) not in COMPARISONS
-            or not simple_column(term.this)
+            or not operand(term.this)
             or not simple_literal(term.expression)
         ):
             return False
@@ -109,7 +123,7 @@ def simple_predicate(node):
 
 def input_relations(query):
     if type(query) is not exp.Select or not allowed_args(
-        query, "expressions", "from_", "joins", "where", "group"
+        query, "expressions", "from_", "joins", "where", "group", "having", "order"
     ):
         return None
     source = query.args.get("from_")
@@ -172,6 +186,48 @@ def daily_group(node):
     )
 
 
+def approved_aggregate(node):
+    return (
+        type(node) in AGGREGATES
+        and allowed_args(node, "this", "big_int")
+        and (
+            simple_column(node.this)
+            or (
+                type(node) is exp.Count
+                and type(node.this) is exp.Star
+                and not any(node.this.args.values())
+            )
+        )
+    )
+
+
+def daily_order(order, daily_groups, group_columns, projections):
+    if (
+        group_columns
+        or len(daily_groups) != 1
+        or not allowed_args(order, "expressions")
+        or len(order.expressions) != 1
+    ):
+        return None
+    sort = order.expressions[0]
+    if type(sort) is not exp.Ordered or not allowed_args(
+        sort, "this", "desc", "nulls_first"
+    ):
+        return None
+    for position, projection in enumerate(projections, start=1):
+        if type(projection) is not exp.Alias or projection.this not in daily_groups:
+            continue
+        if sort.this in (exp.Literal.number(position), projection.this) or (
+            simple_column(sort.this)
+            and not sort.this.table
+            and sort.this.name.lower() == projection.alias.lower()
+        ):
+            direction = "DESC" if sort.args.get("desc") else "ASC"
+            nulls = "FIRST" if sort.args.get("nulls_first") else "LAST"
+            return f"{quote_identifier(projection.alias)} {direction} NULLS {nulls}"
+    return None
+
+
 def qualify_strftime(node):
     if type(node) is exp.TimeToStr:
         return exp.Dot.build(
@@ -220,7 +276,7 @@ def checked_select(sql, allowed_relations, *, aggregate, view_catalog=None):
             else:
                 return None
         output_names = set()
-        has_aggregate = False
+        aggregate_aliases = set()
         for projection in query.expressions:
             aliased = type(projection) is exp.Alias
             expression = projection.this if aliased else projection
@@ -235,23 +291,30 @@ def checked_select(sql, allowed_relations, *, aggregate, view_catalog=None):
                 continue
             if aliased and expression in daily_groups:
                 continue
-            if (
-                not aggregate
-                or type(expression) not in AGGREGATES
-                or not aliased
-                or not allowed_args(expression, "this", "big_int")
-            ):
+            if not aggregate or not aliased or not approved_aggregate(expression):
                 return None
-            argument = expression.this
-            if not simple_column(argument) and not (
-                type(expression) is exp.Count
-                and type(argument) is exp.Star
-                and not any(argument.args.values())
-            ):
-                return None
-            has_aggregate = True
-        if aggregate and not has_aggregate:
+            aggregate_aliases.add(output.name.lower())
+        if aggregate and not aggregate_aliases:
             return None
+
+        having = query.args.get("having")
+        if having is not None:
+
+            def having_operand(node):
+                return approved_aggregate(node) or (
+                    simple_column(node)
+                    and not node.table
+                    and node.name.lower() in aggregate_aliases
+                )
+
+            if not aggregate or not simple_predicate(having.this, having_operand):
+                return None
+        order = query.args.get("order")
+        order_by = None
+        if order is not None:
+            order_by = daily_order(order, daily_groups, group_columns, query.expressions)
+            if order_by is None:
+                return None
         # Re-serialize the checked tree. Never send the log's raw SQL to DuckDB.
         for node in query.walk():
             node.comments = None
@@ -259,7 +322,10 @@ def checked_select(sql, allowed_relations, *, aggregate, view_catalog=None):
             # Resolve the worker's grouping function independently of its search path.
             query = query.transform(qualify_strftime, copy=False)
         return CheckedQuery(
-            query.sql(dialect="duckdb", identify=True), relations, bool(daily_groups)
+            query.sql(dialect="duckdb", identify=True),
+            relations,
+            bool(daily_groups),
+            order_by,
         )
     except (sqlglot.errors.SqlglotError, RecursionError):
         return None

@@ -324,10 +324,8 @@ def reconcile(db, key, args, metadata_catalog, metadata_schema):
             failures += 1
         else:
             ready[name] = (
-                definition,
+                query,
                 spellings[definition],
-                query.relations[0][0],
-                query.uses_strftime,
             )
     if args.publish:
         from analytics_publication import publish

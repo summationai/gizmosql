@@ -28,8 +28,11 @@ def atomic_write(path, write):
             temporary.unlink(missing_ok=True)
 
 
-def write_arrow(db, name, path):
-    reader = db.execute(f'SELECT * FROM main."{name}"').to_arrow_reader(batch_size=4096)
+def write_arrow(db, name, path, order_by=None):
+    sql = f'SELECT * FROM main."{name}"'
+    if order_by:
+        sql += f" ORDER BY {order_by}"
+    reader = db.execute(sql).to_arrow_reader(batch_size=4096)
     if not all(
         pa.types.is_integer(field.type)
         or pa.types.is_decimal(field.type)
@@ -62,7 +65,7 @@ def publish(db, directory, key, args, selected, metadata_catalog, metadata_schem
     """Publish one recent exact SQL spelling per selected materialization."""
     directory.mkdir(mode=0o700, exist_ok=True)
     manifests, blobs = set(), set()
-    for name, (definition, raw_sql, catalog, uses_strftime) in selected.items():
+    for name, (query, raw_sql) in selected.items():
         row = db.execute(
             """
             SELECT m.source_epoch, m.snapshot_id, m.snapshot_time_us, epoch_us(m.refreshed_at),
@@ -71,7 +74,7 @@ def publish(db, directory, key, args, selected, metadata_catalog, metadata_schem
             JOIN main.materialization_build_profile p USING (name)
             WHERE m.name = ? AND m.definition = ?
         """,
-            [name, definition],
+            [name, query.definition],
         ).fetchone()
         if not row or row[0] != args.source_epoch:
             continue
@@ -79,7 +82,7 @@ def publish(db, directory, key, args, selected, metadata_catalog, metadata_schem
         blob = directory / f"{name}_{generation}.arrow"
         if not blob.exists():
             try:
-                if not write_arrow(db, name, blob):
+                if not write_arrow(db, name, blob, query.order_by):
                     continue
             except (duckdb.Error, pa.ArrowException) as error:
                 logging.warning("could not export %s (%s)", name, type(error).__name__)
@@ -91,10 +94,10 @@ def publish(db, directory, key, args, selected, metadata_catalog, metadata_schem
         ).hexdigest()
         manifest = directory / f"match_{match}.json"
         payload = {
-            # Earlier servers must bypass artifacts that require a scalar binding check.
-            "format": 3 if uses_strftime else 2,
+            # Older servers must bypass artifacts that need additional session checks.
+            "format": 4 if query.order_by else 3 if query.uses_strftime else 2,
             "artifact": blob.name,
-            "catalog": catalog,
+            "catalog": query.relations[0][0],
             "epoch": row[0],
             "metadata_catalog": metadata_catalog,
             "metadata_schema": metadata_schema,

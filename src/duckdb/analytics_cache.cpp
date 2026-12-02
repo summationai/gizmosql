@@ -51,7 +51,7 @@ bool PrivateFile(duckdb::Connection& connection, const fs::path& path) {
 }
 
 bool CanUseSourceSnapshot(duckdb::Connection& connection, const std::string& settings,
-                          bool uses_strftime) {
+                          bool uses_strftime, bool ordered) {
   bool eligible = false;
   connection.context->RunFunctionInTransaction([&] {
     if (!connection.IsAutoCommit()) return;
@@ -74,6 +74,16 @@ bool CanUseSourceSnapshot(duckdb::Connection& connection, const std::string& set
                                              duckdb::OnEntryNotFound::RETURN_NULL);
       if (!entry || entry->type != duckdb::CatalogType::SCALAR_FUNCTION_ENTRY ||
           !entry->ParentCatalog().IsSystemCatalog())
+        return;
+    }
+    if (ordered) {
+      // The worker resolves omitted ORDER BY modifiers to these DuckDB defaults.
+      duckdb::Value order;
+      duckdb::Value null_order;
+      if (!connection.context->TryGetCurrentSetting("default_order", order) ||
+          order.ToString() != "ASCENDING" ||
+          !connection.context->TryGetCurrentSetting("default_null_order", null_order) ||
+          null_order.ToString() != "NULLS_LAST")
         return;
     }
     // Compare the caller's settings with the build profile, including when the
@@ -182,10 +192,11 @@ AnalyticsCache::ReadResult AnalyticsCache::TryRead(
     has_manifest = true;
     const auto manifest = json::parse(ReadSmallFile(manifest_path, kMaxMetadataBytes));
     const auto& format = manifest.at("format");
-    if ((format != 2 && format != 3) || manifest.at("epoch") != epoch_ ||
+    if ((format != 2 && format != 3 && format != 4) || manifest.at("epoch") != epoch_ ||
         manifest.at("catalog") != catalog_)
       return {nullptr, "manifest_invalid"};
-    const bool uses_strftime = format == 3;
+    const bool ordered = format == 4;
+    const bool uses_strftime = format == 3 || ordered;
     const auto artifact_name = manifest.at("artifact").get<std::string>();
     static const std::regex artifact_pattern("mv_[0-9a-f]{64}_[0-9a-f]{32}\\.arrow");
     if (!std::regex_match(artifact_name, artifact_pattern))
@@ -193,7 +204,7 @@ AnalyticsCache::ReadResult AnalyticsCache::TryRead(
     const auto artifact = directory_ / "published" / artifact_name;
     const auto settings = manifest.at("settings").get<std::string>();
     if (!PrivateFile(connection, artifact)) return {nullptr, "artifact_unavailable"};
-    if (!CanUseSourceSnapshot(connection, settings, uses_strftime))
+    if (!CanUseSourceSnapshot(connection, settings, uses_strftime, ordered))
       return {nullptr, "session_ineligible"};
 
     // current_snapshot() observes commits from other clients. Match its ID and check
@@ -234,7 +245,7 @@ AnalyticsCache::ReadResult AnalyticsCache::TryRead(
       return {nullptr, "snapshot_changed"};
     if (snapshot->GetValue(1, 0).IsNull() || snapshot->GetValue(2, 0).IsNull())
       return {nullptr, "source_unverified"};
-    if (!CanUseSourceSnapshot(connection, settings, uses_strftime) ||
+    if (!CanUseSourceSnapshot(connection, settings, uses_strftime, ordered) ||
         session.kill_requested.load())
       return {nullptr, "session_ineligible"};
     const auto source = json::array({snapshot->GetValue(0, 0).GetValue<int64_t>(),
